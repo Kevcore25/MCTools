@@ -1,4 +1,4 @@
-VERSION = '1.2'
+VERSION = '1.3'
 
 import socket
 """ CONFIG """
@@ -266,6 +266,8 @@ class KMCE:
         self.chatCommands = {}
         self.chatExpressions = {}
         self.advancementEvents = []
+        self.playerJoinEvents = []
+        self.playerLeaveEvents = []
         self.lineEvents = []
         self.playerCmdTimes = {}
         self.__currentIPIndex = 0
@@ -333,7 +335,33 @@ class KMCE:
         def wrapper(func): 
             self.advancementEvents.append(func)
         return wrapper
+    
+    def on_join(self): 
+        """
+        A decorator that runs when the player joins the game.
 
+        The function needs these parameters:
+        
+        player: The player who joined
+        """
+        def wrapper(func): 
+            self.playerJoinEvents.append(func)
+        return wrapper
+
+    def on_leave(self): 
+        """
+        A decorator that runs when the player leaves the game.
+
+        The function needs these parameters:
+        
+        player: The player who leaves
+        reason: The reason for leaving
+        """
+        def wrapper(func): 
+            self.playerLeaveEvents.append(func)
+        return wrapper
+    
+    
     def line(self): 
         """
         A decorator that runs when the log is updated.
@@ -561,6 +589,20 @@ class KMCE:
 
             for func in self.advancementEvents:
                 func(player.strip(), advancement)
+
+        elif " lost connection: " in line: 
+            text = line.split(': ', 1)[1]
+
+            player, reason = text.split(' lost connection: ', 1)
+
+            for func in self.playerLeaveEvents:
+                func(player.strip(), reason)
+
+        elif " joined the game" in line: # Can use "logged in with ..." but this is easier to implement
+            player = line.split(': ', 1)[1].split(" joined the game")[0]
+
+            for func in self.playerJoinEvents:
+                func(player.strip())
 
         # Run line for generic line events
         for func in self.lineEvents:
