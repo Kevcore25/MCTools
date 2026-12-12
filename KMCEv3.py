@@ -1,6 +1,18 @@
-VERSION = '1.3'
+VERSION = '2.0'
+
+'''
+2.0 release notes:
+- The KCKMCE class is no longer present in KMCEv3.py
+  - KCKMCE is moved on to its own project
+- Increased error handling with connection tests
+- Added `on_join` and `on_leave` events
+
+This release mainly removes KCKMCE and greatly focuses on error handling
+to ensure the smoothest experience for players.
+'''
 
 import socket
+
 """ CONFIG """
 # You can change the config in your file by changing the Config.CONFIG_NAME value
 class Config:
@@ -22,8 +34,21 @@ class Config:
     # Critical connection errors will still be printed. However, disabling this will print less
     CONNECTION_LOGS = False
 
+    # Whether to check for updates when starting.
+    # Updates are applied automatically by rewriting the file and requires a program restart to be applied.
+    CHECK_FOR_UPDATES = True
+
     # All possible RCON IPs that the script tries
     RCON_IPS = ["0.0.0.0", "127.0.0.1"] + [socket.gethostbyname_ex(socket.gethostname())[2]]
+
+    # The connection test case to use. Can be one of the following options:
+    #  none: Always return True without running any commands
+    #  help: Runs the `help` command. Does not store anything
+    #  list: Runs the `list` command and stores the list of players to self.currentPlayers
+    #  version: Runs the `version` command and stores info to self.serverInfo
+    # The default option is `list`. If your server runs 1.21.6+, considering switching to `version`
+    TEST_CASE = 'list'
+
 
 """ END OF CONFIG """
 
@@ -263,6 +288,9 @@ class KMCE:
 
         self.DIRECTORY = directory
 
+        self.currentPlayers = []
+        self.serverInfo = {}
+
         self.chatCommands = {}
         self.chatExpressions = {}
         self.advancementEvents = []
@@ -292,8 +320,6 @@ class KMCE:
         def wrapper(func): 
             self.serverCommands[command] = func 
         return wrapper
-
-
 
     def chat_command(self, command: str): 
         """
@@ -361,7 +387,6 @@ class KMCE:
             self.playerLeaveEvents.append(func)
         return wrapper
     
-    
     def line(self): 
         """
         A decorator that runs when the log is updated.
@@ -374,7 +399,6 @@ class KMCE:
             self.lineEvents.append(func)
         return wrapper
 
-
     def chat(self, expression: str):
         return self.chat(expression)
 
@@ -386,8 +410,6 @@ class KMCE:
         def wrapper(func):
             self.entityDeaths.append(func)
         return wrapper
-
-
 
     def store_config(self):
         """
@@ -418,7 +440,7 @@ class KMCE:
             print("Unable to fetch the server.properties file from the current directory")
         except AttributeError:
             print("Unable to initialize the RCON configuration as it cannot find the appropriate config values")
-
+        
         # Get logs location
         self.LOGFILE = os.path.join(self.DIRECTORY, "logs", "latest.log")
 
@@ -441,12 +463,12 @@ class KMCE:
                 print(f"Attempting to try {ips[self.__currentIPIndex]}...")
             self.__RCON = MCRcon(ips[self.__currentIPIndex], self.__PASSWORD, self.__PORT)
             self.__RCON.connect()
-            if len(self.__RCON.command("list")) == 0:
-                raise MCRconException("'list' command is empty")
+            if not self.run_connection_test():
+                raise MCRconException("Connection test case failed")
             if Config.CONNECTION_LOGS:
                 print("RCON IP switch successful")
             return True
-        except MCRconException as e:
+        except (MCRconException, ConnectionError) as e:
             if Config.CONNECTION_LOGS:
                 print(f"Failed: {e}")
             self.__try_next()
@@ -475,11 +497,12 @@ class KMCE:
         """
         Examples on a PaperMC server:
 
-        Running a command (Bukkit only):
+        Running a command (PaperMC only):
         [12:00:00] [Server thread/INFO]: Player issued server command: /command example
 
         Saying a message:
-        [12:00:00] [Async Chat Thread - #1/INFO]: [Not Secure] <Player> .command example
+        On PaperMC: [12:00:00] [Async Chat Thread - #1/INFO]: [Not Secure] <Player> .command example
+        On Vanilla: [12:00:00] [Server thread/INFO]: [Not Secure] <Player> .command example
 
         Named entity died:
         [12:00:00] [Server thread/INFO]: Named entity EntityZombie['Named Zombie'/19208, uuid='798c0dec-db2c-403b-a83e-70e675f539d0', l='ServerLevel[world]', x=0.00, y=0.00, z=0.00, cpos=[0, -7], tl=385, v=true] died: Named Zombie was killed by magic while trying to escape Player
@@ -487,7 +510,6 @@ class KMCE:
 
         # First determine of which type
         # Then, parse the line
-        
         # Saying a message
         if "<" in line and ">" in line:
             # Get user and the message.
@@ -513,7 +535,7 @@ class KMCE:
         # Running a command.
         # This only works on BUKKIT/PaperMC servers
         # Notice for any below detections, player messages are expected not to work due to satisifying the if statement above
-        elif "issued server command" in line:
+        elif " issued server command " in line:
             # Get user and the command.
             player, command = line.split(" issued server command: ")
 
@@ -608,37 +630,164 @@ class KMCE:
         for func in self.lineEvents:
             func(line)
 
-    def check_connection(self, retried = 0, lastMod = 0):
+    def is_rcon_alive(self) -> bool:
+        """
+        Passively checks whether the current RCON socket is still connected
+        """
         try:
-            mod = os.stat(self.LOGFILE).st_size
+            sock = self.__RCON.socket
+        except AttributeError:
+            return False
+        if sock is None:
+            return False
 
-            if lastMod != mod or retried > 12:
-                self.rcon_connect()
-                retried = -1
+        try:
+            # Socket was closed locally
+            if sock.fileno() == -1:
+                return False
 
-            threading.Timer(10, self.check_connection, args=(retried+1, mod)).start()
+            readable, _, errored = select.select([sock], [], [sock], 0)
+            if errored:
+                return False
+            if readable:
+                # Use the raw socket recv so this also works on SSL sockets (which disallow flags)
+                data = socket.socket.recv(sock, 1, socket.MSG_PEEK | getattr(socket, 'MSG_DONTWAIT', 0))
+                if data == b'':
+                    return False
+            return True
+        except BlockingIOError:
+            return True
+        except (OSError, ValueError):
+            return False
+
+    def check_connection(self):
+        """Periodically checks if the RCON connection is still valid, reconnecting only if it is not"""
+        delay = 5
+        try:
+            try:
+                self.__RCON
+            except AttributeError:
+                # No RCON configured; nothing to check
+                return
+
+            if not self.is_rcon_alive():
+                if Config.CONNECTION_LOGS:
+                    print("RCON connection lost, reconnecting...")
+                try:
+                    self.__RCON.disconnect()
+                except Exception:
+                    pass
+
+                if self.rcon_connect():
+                    print("RCON connected")
+                else:
+                    print("Cannot connect to RCON, trying again in 10s")
+                    delay = 10
         except Exception:
             if Config.CONNECTION_LOGS:
                 print_exc()
-            threading.Timer(60, self.check_connection, args=(retried+1, 0)).start()
+            delay = 10
 
-    def rcon_connect(self) -> bool:
+        t = threading.Timer(delay, self.check_connection)
+        t.daemon = True
+        t.start()
+
+    def run_connection_test(self) -> bool:
+        # Run a small test command
+        match Config.TEST_CASE.lower().strip():
+            case 'none':
+                return True
+            
+            case 'help': 
+                return len(self.__RCON.command("list")) > 0
+            
+            case 'list':
+                result = self.__RCON.command("list")
+                if len(result) > 0:
+                    try:
+                        self.currentPlayers = result.split(": ", 1)[1].split(", ").remove('')
+                        return True
+                    except IndexError:
+                        pass
+
+            case 'version':
+                result = self.__RCON.command("version")
+                if len(result) > 0:
+                    try:
+                        for ln in result.splitlines()[1:]:
+                            k, v = ln.rstrip('\n').split(' = ', 1)
+                            self.serverInfo[k] = v
+
+                        return True
+                    except IndexError:
+                        pass
+
+        return False
+
+    def get_players(self, use_fallback: bool = True) -> list[str]:
+        """
+        Returns the current players on the server. 
+
+        :param use_fallback: If the connection fails, it will attempt to use the stored value instead
+        
+        You may also choose to directly read the `currentPlayers` attribute which gets it based on connection test results.
+        The `currentPlayers` attribute is less accurate but doesn't require another command to run.
+        """
+        try:
+            return self.run('list').split(": ", 1)[1].split(", ").remove('')
+        except IndexError:
+            if use_fallback:
+                return self.currentPlayers
+            
+            return []
+
+    def get_server_info(self) -> dict[str, str]:
+        """
+        Returns the server information gained through `/version`. 
+        Only works for 1.21.6+.
+
+        NOTE: All values are of type String. You must convert to int/float as necessary yourself.
+        Also, values are stored so the command only runs once; if the server changes later, the program must restart before changes are shown.
+        """
+        if len(self.serverInfo) == 0:
+            for ln in self.run('version').splitlines()[1:]:
+                k, v = ln.rstrip('\n').split(' = ', 1)
+                self.serverInfo[k] = v      
+
+        return self.serverInfo
+
+    def rcon_connect(self, run_test: bool = True) -> bool:
         try:
             self.__RCON.connect()
-            return True
-        except MCRconException:
+            if run_test:
+                if self.run_connection_test():
+                    return True
+                else:
+                    print(f"RCON connection test failed, trying other IPs")
+                    return self.__try_next()
+            else:
+                return True
+        
+        except (MCRconException, ConnectionError):
             if Config.CONNECTION_LOGS:
                 print("RCON connection failed, trying other IPs")
             return self.__try_next()
-
+        except Exception as e:
+            print(f"RCON connection failed with fatal error: {e}\nTrying other IPs...")
+            return self.__try_next()
+        
     def start(self):
+        """
+        Starts the KMCE watcher
+        """
+
         lastMod = os.stat(self.LOGFILE).st_size
         seek = lastMod
 
         try:
             self.__RCON.connect()
             print("RCON connected.")
-        except ConnectionError:
+        except (ConnectionError, ConnectionRefusedError):
             print("Unable to connect to RCON. Commands will be disabled.")
         except AttributeError:
             print("No RCON is set up, so commands will not work.")
@@ -680,16 +829,21 @@ class KMCE:
                 print_exc()
                 time.sleep(3)
 
-    def run(self, command: str) -> str:
+    def run(self, command: str, run_test: bool = False) -> str:
         """
         Runs a command to the Minecraft server.
         Only works if RCON is enabled.
 
-        @param command: The command to run
+        :param command: The command to run
+        :param run_test: If true, a test command is ran to see if it works or not
         """
         try:
+            if run_test:
+                if not self.run_connection_test():
+                    self.rcon_connect()
+
             return self.__RCON.command(command)
-        except (MCRconException):
+        except (MCRconException, BrokenPipeError):
             # Try connecting again
             if self.rcon_connect():
                 return self.__RCON.command(command)
@@ -704,7 +858,7 @@ class KMCE:
         @param command: The command to run
         """
         return self.run(f"tellraw {player} {compact_JSON(components)}")
-
+            
     def get_scoreboard(self, player: str, objective: str) -> int:
         """Function to obtain a scoreboard value of a player"""
 
@@ -714,277 +868,15 @@ class KMCE:
             return 0
         
         try:
-            return int(re.search(r'\d+', result.replace(player,"")).group())
+            return int(re.search(r'\d+', result.replace(player, "")).group())
         except:
             return 0
 
-def get_server():
-    """Gets the server address of the KCash Account System"""
-    import dns.resolver
-    return dns.resolver.resolve("kcmcserver.kcservers.ca", "TXT")[0].to_text()[1:-1]
+# Since 2.0, KCKMCE is moved to its own separate project.
+# KMCE now remains its own project and KCKMCE builds on top of KMCE.
+# However, to keep some compatability, the KCKMCE class will reference 
+# to the KMCE class to at least allow old programs using KCKMCE to run.
+KCKMCE = KMCE
 
-class KCKMCE(KMCE):
-    """
-    KMCE with preset starting tools for the KCash Account System.
-
-    It includes a shop system, a basic balance viewer, and a KCash saver/loader.
-    """
-
-    def __init__(self, directory: str = ''):
-        super().__init__(directory)
-        self.setup_preset_cmds()
-
-    def setup_preset_cmds(self):
-        # Get KCMC server
-        server = get_server()
-
-        def request(arg: str) -> dict:
-            return requests.get(f"http://{server}/cmd/{arg}").json()
-
-        # Basic .help
-        def func(player: str, args: tuple[str]):
-            """Shows a list of commands available on this server"""
-            for cmd, func in self.chatCommands.items():
-                if cmd.startswith('.'):
-                    self.tellraw(player, [
-                        {"text": f"{cmd}: {func.__doc__}", "color": "light_purple"},
-                    ])
-
-        self.chatCommands['.help'] = func
-
-        # Basic .kcash or .bal viewer
-        def func(player: str, args: tuple[str]):
-            """Shows the views"""
-            bal = request(f"READ bal FOR {player}").get("output", 0)
-
-            self.tellraw(player, [
-                {"text": "\nYour KCash Balance:\nLocally (on this server): ", "color": "light_purple"}, {"score": {"name": player, "objective": "kcash"}, "color": "green"},
-                {"text": f"\nGlobally (on your account): ", "color": "light_purple"}, {"text": f"{bal:>,}/1M\n", "color": "green"},
-                {"text": "Make sure to regularly .save!\n", "color": "gray", "italic": True}
-            ])
-
-        self.chatCommands['.bal'] = self.chatCommands['.kcash'] = func
-
-        # Basic .save 
-        def func(player: str, args: tuple[str]):
-            """Adds the current local KCash to the global KCash account"""
-            bal = self.get_scoreboard(player, "kcash")
-            r = request(f"ADD {bal} FOR {player}")
-            if r.get('success'):
-                self.run(f"scoreboard players set {player} kcash 0")
-                self.tellraw(player, [
-                    {"text": f"\nSuccessfully uploaded {bal} KCash to your global account!\nYou now have {r.get('output')} global KCash.\n", "color": "green"}
-                ])
-            else:
-                self.tellraw(player, [
-                    {"text": f"\nThere was an error saving your account: {r.get('reason')}!\n", "color": "red"}
-                ])
-        
-        self.chatCommands['.save'] = func
-
-        # Basic .load 
-        def func(player: str, args: tuple[str]):
-            """Transfers the global KCash into local"""
-            r = request(f"TRANSFER FOR {player}")
-            if r.get('success'):
-                self.run(f"scoreboard players add {player} kcash {r.get('output')}")
-                self.tellraw(player, [
-                    {"text": f"\nSuccessfully loaded {r.get('output')} KCash to your local account!\n", "color": "green"}
-                ])
-            else:
-                self.tellraw(player, [
-                    {"text": f"\nThere was an error saving your account: {r.get('reason')}!\n", "color": "red"}
-                ])
-        
-        self.chatCommands['.load'] = func
-
-
-        # Shop system 
-        def func(player: str, args: tuple[str]):
-            """Shows the list of items that can be purchased"""
-
-            # Get balances
-            globalBal = request(f"READ bal FOR {player}").get("output", 0)
-            localBal = self.get_scoreboard(player, "kcash")
-
-            def ceil(num: float):
-                if num.is_integer():
-                    return int(num)
-                else:
-                    return int(num) + 1
-                
-            def compactNum(n: int) -> str:
-                if n > 1_000_000:
-                    return ">1M"
-                if n == 1_000_000:
-                    return "1M"
-                if n >= 1_000:
-                    val = ceil(n / 100.0) / 10.0
-                    return f"{int(val)}k" if val.is_integer() else f"{val}k"
-                return str(n)
-
-            def compactNumFloor(n: int) -> str:
-                if n > 1_000_000:
-                    return ">1M"
-                if n == 1_000_000:
-                    return "1M"
-                if n >= 1_000:
-                    val = int(n / 100.0) / 10.0
-                    return f"{int(val)}k" if val.is_integer() else f"{val}k"
-                return str(n)
-
-            # Get page number
-            if len(args) > 0 and args[0].isdigit():
-                page = int(args[0])
-            else:
-                page = 1
-
-            # Setup for loop
-            ITEMS_PER_PAGE = 5
-            startI = (page - 1) * ITEMS_PER_PAGE
-            endI = startI + ITEMS_PER_PAGE
-
-            # Check if it exists. If it doesn't, tell the player
-            if os.path.exists('shop.yml'):
-                with open('shop.yml', 'r') as f:
-                    items: dict = yaml.safe_load(f)
-            else:
-                return self.tellraw(player, {"text": "\nThere is no shop set up on this server!\n", "color": "red"})
-
-            # Send KCash shop heading
-            self.tellraw(player, [
-                {"text": "========= KCash Shop ==========", "color": "light_purple"},
-                {"text": f"\nYou currently have {compactNumFloor(globalBal)} KCash.\n", "color": "gray", "italic": True,
-                    "click_event":{"action":"suggest_command","command":f".kcash"}, 
-                    "hover_event":{"action":"show_text","value":[{"text": f"{globalBal} Global KCash", "color": "yellow"},{"text": f"\nOr {globalBal+localBal} ({compactNumFloor(globalBal+localBal)}) Total KCash", "color": "gray"}]}
-                }
-            ])
- 
-            
-            itemKeys = list(items)
-            for i in range(startI, endI):
-                # See if it exists. Otherwise, break the for loop
-                try:
-                    itemID = itemKeys[i]
-                except IndexError:
-                    break
-
-                item = items[itemID]
-
-                self.tellraw(player, [
-                    {"text": item['Name'], "color": "aqua" if item['Stock'] > 0 else "red",
-                        "click_event":{"action":"suggest_command","command":f".buy {itemID}"},
-                        "hover_event":{"action":"show_text","value":[{"text": item['Description'], "color": "gray"},{"text":f"\nID: {itemID}\nCost: {item['Cost']} | Stock available: {item['Stock']}", "color": "aqua"}]}
-                    },
-                    {"text": ": ", "color": "green"},
-                    {"text": f"{compactNum(item['Cost'])} KCash", "color": ("yellow" if globalBal >= item['Cost'] else "#8c8651"), 
-                        "click_event":{"action":"suggest_command","command":f".buy {itemID}"}, 
-                        "hover_event":{"action":"show_text","value":[{"text": f"Click here to buy! ({item['Cost']} KCash)", "color": "yellow"},{"text": f"\nCosts {round(item['Cost']/globalBal*100, 1) if globalBal != 0 else 'inf'}% of your balance.", "color": "gray", "italic": True}]}
-                    }
-                ])
-
-            # Send ending message
-            self.tellraw(player, [
-                {"text": "======", "color": "light_purple"},
-                {"text": " << "} | ({"color": "yellow", "click_event":{"action":"suggest_command","command":f".shop {page - 1}"}} if page > 1 else {"color": "gray"}),
-                {"text": f"Pg. {page} out of {len(items) // ITEMS_PER_PAGE + 1}", "color": "light_purple"},
-                {"text": " >> "} | ({"color": "yellow", "click_event":{"action":"suggest_command","command":f".shop {page + 1}"}} if page < len(items) // ITEMS_PER_PAGE + 1 else {"color": "gray"}),
-                {"text": "======", "color": "light_purple"}
-            ])
-
-        self.chatCommands['.shop'] = func
-
-        # Buy item 
-        def func(player: str, args: tuple[str]):
-            """Purchase an item"""
-
-            if len(args) == 0:
-                return self.tellraw(player, {"text": "\nNo Item ID specified!\n", "color": "red"})
-
-            bal = int(request(f"READ bal FOR {player}").get("output", 0))
-            itemID = args[0]
-
-            if len(args) == 2 and str(args[1]).isdigit():
-                amt = int(args[1])
-            else:
-                amt = 1
-
-            # Check if it exists. If it doesn't, tell the player
-            if os.path.exists('shop.yml'):
-                with open('shop.yml', 'r') as f:
-                    items: dict = yaml.safe_load(f)
-            else:
-                return self.tellraw(player, {"text": "\nThere is no shop set up on this server!\n", "color": "red"})
-
-            if itemID in items:
-                item = items[itemID]
-                # Check stock
-                if amt > item['Stock']:
-                    self.tellraw(player, {"text": f"\n{item['Name']} has ran out of stock!\n" + f"You can only buy up to {item['Stock']} of this item.\n" if item['Stock'] > 0 else "", "color": "red"})
-
-                # Check cost
-                elif bal < item['Cost'] * amt:
-                    self.tellraw(player, {"text": f"\nYou do not have enough KCash to purchase this item!\nYou need {item['Cost'] - bal} more KCash to buy this item!\n", "color": "red"})
-
-                else:
-                    r = request(f"ADD -{item['Cost']*amt} FOR {player}")
-                    if r.get('success'):
-                        # Run command
-                        for i in range(amt):
-                            self.run(f"execute as {player} at @s run " + item['Command'])
-
-                        # Remove AMT from stock, and save it
-                        item['Stock'] -= amt
-
-                        with open('shop.yml', 'w') as f:
-                            yaml.safe_dump(items, f)
-
-                        self.tellraw(player, {"text": f"\nSuccessfully bought {amt} {item['Name']} for {item['Cost']*amt} KCash!\n", "color": "green"})
-
-                    else:
-                        self.tellraw(player, [
-                            {"text": f"\nThere was an error when making the purchase: {r.get('reason')}!\n", "color": "red"}
-                        ])
-            else:
-                self.tellraw(player, {"text": f"\n{itemID} does not exist!\n", "color": "red"})
-        
-        self.chatCommands['.buy'] = func
-
-
-
-class BotKMCE(KCKMCE):
-    def __init__(self, bot):
-        super().__init__('')
-        self.BOT = bot
-        self.setup_preset_cmds()
-
-        def func(player: str, args: tuple[str]):
-            """Purchase an item"""
-            bal = self.run("/scoreboard players get @s kcash")
-            print("Balance", bal)
-
-        self.chatCommands['.get'] = func
-
-
-
-
-    def run(self, command: str) -> str:
-        """
-        Runs a command to the Minecraft server.
-
-        @param command: The command to run
-        """
-        print(command)
-        bot = self.BOT
-        
-        bot.chat(command)
-        while True:
-            with bot.lock:
-                if bot.output is not None:
-                    print("Command", bot.output)
-                    return bot.output
-            # small non-blocking sleep to yield CPU
-            time.sleep(0.001)
-
-
-updater()
+if Config.CHECK_FOR_UPDATES:
+    updater()
